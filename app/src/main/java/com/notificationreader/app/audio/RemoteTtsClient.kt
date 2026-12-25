@@ -29,6 +29,17 @@ sealed interface RemoteTtsResult {
     ) : RemoteTtsResult
 }
 
+data class RemoteVoiceProfile(
+    val voiceId: String,
+    val name: String,
+    val language: String?
+)
+
+sealed interface RemoteVoicesResult {
+    data class Success(val profiles: List<RemoteVoiceProfile>) : RemoteVoicesResult
+    data class Failure(val reason: String) : RemoteVoicesResult
+}
+
 class RemoteTtsClient(
     baseCacheDir: File,
     private val clock: () -> Long = System::currentTimeMillis
@@ -191,6 +202,53 @@ class RemoteTtsClient(
         }
     }
 
+    suspend fun fetchVoices(
+        baseUrl: String,
+        apiKey: String
+    ): RemoteVoicesResult = withContext(Dispatchers.IO) {
+        val endpoint = resolveVoicesEndpoint(baseUrl)
+            ?: return@withContext RemoteVoicesResult.Failure("Некоректний URL сервера")
+
+        var connection: HttpURLConnection? = null
+        try {
+            connection = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = CONNECT_TIMEOUT_MS
+                readTimeout = VOICES_READ_TIMEOUT_MS
+                useCaches = false
+                setRequestProperty("Accept", "application/json")
+                val trimmedKey = apiKey.trim()
+                if (trimmedKey.isNotEmpty()) {
+                    setRequestProperty("Authorization", "Bearer $trimmedKey")
+                }
+            }
+
+            val statusCode = connection.responseCode
+            if (statusCode !in 200..299) {
+                return@withContext RemoteVoicesResult.Failure("HTTP $statusCode")
+            }
+
+            val body = connection.inputStream.use { stream ->
+                readLimitedBytes(stream, MAX_VOICES_BYTES)
+            }.toString(Charsets.UTF_8)
+
+            RemoteVoicesResult.Success(parseVoiceProfilesJson(body))
+        } catch (e: ConnectException) {
+            RemoteVoicesResult.Failure("Не вдалося підключитися до ПК")
+        } catch (e: UnknownHostException) {
+            RemoteVoicesResult.Failure("Хост сервера не знайдено")
+        } catch (e: NoRouteToHostException) {
+            RemoteVoicesResult.Failure("Немає маршруту до ПК")
+        } catch (e: SocketTimeoutException) {
+            RemoteVoicesResult.Failure("Таймаут підключення до ПК")
+        } catch (e: Exception) {
+            val message = e.message?.take(120)?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName
+            RemoteVoicesResult.Failure(message)
+        } finally {
+            runCatching { connection?.disconnect() }
+        }
+    }
+
     fun clearCache(): Int = synchronized(cacheLock) {
         val files = cacheDir.listFiles() ?: return 0
         var deleted = 0
@@ -279,7 +337,9 @@ class RemoteTtsClient(
     companion object {
         private const val CACHE_FOLDER_NAME = "remote_tts_cache"
         private const val CONNECT_TIMEOUT_MS = 3_000
+        private const val VOICES_READ_TIMEOUT_MS = 8_000
         private const val MAX_AUDIO_BYTES = 15 * 1024 * 1024
+        private const val MAX_VOICES_BYTES = 2 * 1024 * 1024
         private const val MAX_ERROR_BYTES = 4 * 1024
         private const val MAX_CACHE_FILES = 150
         private const val MAX_CACHE_BYTES = 40L * 1024L * 1024L
@@ -309,6 +369,210 @@ class RemoteTtsClient(
 
             val host = runCatching { URI(endpoint).host }.getOrNull()
             return if (!host.isNullOrBlank()) endpoint else null
+        }
+
+        fun resolveVoicesEndpoint(rawUrl: String): String? {
+            val trimmed = rawUrl.trim()
+            if (trimmed.isEmpty()) return null
+
+            val withScheme = if (
+                trimmed.startsWith("http://", ignoreCase = true) ||
+                trimmed.startsWith("https://", ignoreCase = true)
+            ) {
+                trimmed
+            } else {
+                "http://$trimmed"
+            }
+
+            var normalized = withScheme.trimEnd('/')
+            normalized = when {
+                normalized.endsWith("/v1/audio/speech", ignoreCase = true) ->
+                    normalized.dropLast("/v1/audio/speech".length)
+                normalized.endsWith("/v1/audio/voices", ignoreCase = true) ->
+                    normalized.dropLast("/v1/audio/voices".length)
+                normalized.endsWith("/tts", ignoreCase = true) ->
+                    normalized.dropLast("/tts".length)
+                normalized.endsWith("/v1", ignoreCase = true) ->
+                    normalized.dropLast("/v1".length)
+                else -> normalized
+            }.trimEnd('/')
+
+            val endpoint = "$normalized/v1/audio/voices"
+            val host = runCatching { URI(endpoint).host }.getOrNull()
+            return if (!host.isNullOrBlank()) endpoint else null
+        }
+
+        fun parseVoiceProfilesJson(json: String): List<RemoteVoiceProfile> {
+            val keyIndex = json.indexOf("\"voices\"")
+            if (keyIndex < 0) return emptyList()
+
+            var idx = keyIndex + "\"voices\"".length
+            while (idx < json.length && json[idx].isWhitespace()) idx++
+            if (idx >= json.length || json[idx] != ':') return emptyList()
+            idx++
+            while (idx < json.length && json[idx].isWhitespace()) idx++
+            if (idx >= json.length || json[idx] != '[') return emptyList()
+            idx++
+
+            val profiles = mutableListOf<RemoteVoiceProfile>()
+            while (idx < json.length) {
+                while (idx < json.length && json[idx].isWhitespace()) idx++
+                if (idx >= json.length || json[idx] == ']') break
+                if (json[idx] == ',') {
+                    idx++
+                    continue
+                }
+                if (json[idx] != '{') {
+                    idx++
+                    continue
+                }
+
+                val objEnd = findMatchingBrace(json, idx)
+                if (objEnd < 0) break
+                val objText = json.substring(idx, objEnd + 1)
+                idx = objEnd + 1
+
+                val fields = parseFlatJsonStringFields(objText)
+                val type = fields["type"] ?: continue
+                if (!type.equals("profile", ignoreCase = true)) continue
+
+                val voiceId = (fields["voice_id"] ?: fields["id"])?.trim().orEmpty()
+                if (voiceId.isEmpty()) continue
+                val name = fields["name"]?.trim()?.takeIf { it.isNotEmpty() } ?: voiceId
+                val language = fields["language"]?.trim()?.takeIf { it.isNotEmpty() }
+
+                profiles.add(RemoteVoiceProfile(voiceId = voiceId, name = name, language = language))
+            }
+
+            return profiles
+        }
+
+        private fun findMatchingBrace(json: String, startIndex: Int): Int {
+            var depth = 0
+            var inString = false
+            var escaped = false
+            for (i in startIndex until json.length) {
+                val ch = json[i]
+                if (inString) {
+                    if (escaped) {
+                        escaped = false
+                    } else if (ch == '\\') {
+                        escaped = true
+                    } else if (ch == '"') {
+                        inString = false
+                    }
+                } else {
+                    when (ch) {
+                        '"' -> inString = true
+                        '{' -> depth++
+                        '}' -> {
+                            depth--
+                            if (depth == 0) return i
+                        }
+                    }
+                }
+            }
+            return -1
+        }
+
+        private fun parseFlatJsonStringFields(obj: String): Map<String, String> {
+            val result = HashMap<String, String>()
+            var idx = 1
+            val end = obj.length - 1
+
+            while (idx < end) {
+                while (idx < end && (obj[idx].isWhitespace() || obj[idx] == ',')) idx++
+                if (idx >= end || obj[idx] != '"') break
+
+                val (key, afterKey) = readJsonString(obj, idx) ?: break
+                idx = afterKey
+                while (idx < end && obj[idx].isWhitespace()) idx++
+                if (idx >= end || obj[idx] != ':') break
+                idx++
+                while (idx < end && obj[idx].isWhitespace()) idx++
+                if (idx >= end) break
+
+                when (obj[idx]) {
+                    '"' -> {
+                        val (value, afterVal) = readJsonString(obj, idx) ?: break
+                        result[key] = value
+                        idx = afterVal
+                    }
+                    '{', '[' -> {
+                        idx = skipNestedValue(obj, idx)
+                    }
+                    else -> {
+                        while (idx < end && obj[idx] != ',' && obj[idx] != '}') idx++
+                    }
+                }
+            }
+            return result
+        }
+
+        private fun readJsonString(text: String, startQuote: Int): Pair<String, Int>? {
+            if (startQuote >= text.length || text[startQuote] != '"') return null
+            val sb = StringBuilder()
+            var i = startQuote + 1
+            while (i < text.length) {
+                val ch = text[i]
+                if (ch == '"') {
+                    return sb.toString() to (i + 1)
+                }
+                if (ch == '\\') {
+                    i++
+                    if (i >= text.length) return null
+                    when (val esc = text[i]) {
+                        '"', '\\', '/' -> sb.append(esc)
+                        'b' -> sb.append('\b')
+                        'f' -> sb.append('\u000C')
+                        'n' -> sb.append('\n')
+                        'r' -> sb.append('\r')
+                        't' -> sb.append('\t')
+                        'u' -> {
+                            if (i + 4 >= text.length) return null
+                            val hex = text.substring(i + 1, i + 5)
+                            val codePoint = hex.toIntOrNull(16) ?: return null
+                            sb.append(codePoint.toChar())
+                            i += 4
+                        }
+                        else -> sb.append(esc)
+                    }
+                } else {
+                    sb.append(ch)
+                }
+                i++
+            }
+            return null
+        }
+
+        private fun skipNestedValue(text: String, startIndex: Int): Int {
+            val open = text[startIndex]
+            val close = if (open == '{') '}' else ']'
+            var depth = 0
+            var inString = false
+            var escaped = false
+            for (i in startIndex until text.length) {
+                val ch = text[i]
+                if (inString) {
+                    if (escaped) {
+                        escaped = false
+                    } else if (ch == '\\') {
+                        escaped = true
+                    } else if (ch == '"') {
+                        inString = false
+                    }
+                } else {
+                    when (ch) {
+                        '"' -> inString = true
+                        open -> depth++
+                        close -> {
+                            depth--
+                            if (depth == 0) return i + 1
+                        }
+                    }
+                }
+            }
+            return text.length
         }
 
         fun buildRequestBody(

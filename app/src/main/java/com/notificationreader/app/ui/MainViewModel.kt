@@ -8,6 +8,8 @@ import com.notificationreader.app.audio.HeadphoneDetector
 import com.notificationreader.app.audio.HeadphoneStatus
 import com.notificationreader.app.audio.RemoteTtsClient
 import com.notificationreader.app.audio.RemoteTtsResult
+import com.notificationreader.app.audio.RemoteVoiceProfile
+import com.notificationreader.app.audio.RemoteVoicesResult
 import com.notificationreader.app.audio.SpeechSegment
 import com.notificationreader.app.audio.TtsSpeechEngine
 import com.notificationreader.app.data.InstalledAppInfo
@@ -34,6 +36,8 @@ data class MainUiState(
     val speechRate: Float = 1.0f,
     val remoteTts: RemoteTtsSettings = RemoteTtsSettings(),
     val isTestingRemoteTts: Boolean = false,
+    val remoteVoices: List<RemoteVoiceProfile> = emptyList(),
+    val isLoadingRemoteVoices: Boolean = false,
     val hasNotificationAccess: Boolean = false,
     val isServiceConnected: Boolean = false,
     val headphoneStatus: HeadphoneStatus = HeadphoneStatus(isConnected = false),
@@ -67,7 +71,9 @@ private data class RuntimeSnapshot(
 private data class TtsSnapshot(
     val isReady: Boolean,
     val languageAvailability: Map<SupportedLanguage, Boolean>,
-    val isTestingRemoteTts: Boolean
+    val isTestingRemoteTts: Boolean,
+    val remoteVoices: List<RemoteVoiceProfile>,
+    val isLoadingRemoteVoices: Boolean
 )
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
@@ -80,6 +86,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         SupportedLanguage.entries.associateWith { false }
     )
     private val _isTestingRemoteTts = MutableStateFlow(false)
+    private val _remoteVoices = MutableStateFlow<List<RemoteVoiceProfile>>(emptyList())
+    private val _isLoadingRemoteVoices = MutableStateFlow(false)
     private val _allApps = MutableStateFlow<List<InstalledAppInfo>>(emptyList())
     private val _isLoadingApps = MutableStateFlow(true)
     private val _filterState = MutableStateFlow(FilterState())
@@ -120,12 +128,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val ttsFlow = combine(
         testTtsEngine.isReady,
         _languageAvailability,
-        _isTestingRemoteTts
-    ) { ready, availability, testingRemote ->
+        _isTestingRemoteTts,
+        _remoteVoices,
+        _isLoadingRemoteVoices
+    ) { ready, availability, testingRemote, voices, loadingVoices ->
         TtsSnapshot(
             isReady = ready,
             languageAvailability = availability,
-            isTestingRemoteTts = testingRemote
+            isTestingRemoteTts = testingRemote,
+            remoteVoices = voices,
+            isLoadingRemoteVoices = loadingVoices
         )
     }
 
@@ -174,6 +186,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             speechRate = settings.speechRate,
             remoteTts = settings.remoteTts,
             isTestingRemoteTts = tts.isTestingRemoteTts,
+            remoteVoices = tts.remoteVoices,
+            isLoadingRemoteVoices = tts.isLoadingRemoteVoices,
             hasNotificationAccess = runtime.hasNotificationAccess,
             isServiceConnected = runtime.isServiceConnected,
             headphoneStatus = runtime.headphoneStatus,
@@ -278,6 +292,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun clearRemoteTtsCache() {
         val deleted = remoteTtsClient.clearCache()
         _snackbarMessages.tryEmit("Кеш VoiceStudio очищено (видалено файлів: $deleted)")
+    }
+
+    fun loadRemoteVoices(baseUrl: String, apiKey: String) {
+        viewModelScope.launch {
+            _isLoadingRemoteVoices.value = true
+            try {
+                when (val result = remoteTtsClient.fetchVoices(baseUrl, apiKey)) {
+                    is RemoteVoicesResult.Success -> {
+                        _remoteVoices.value = result.profiles
+                        if (result.profiles.isEmpty()) {
+                            _snackbarMessages.tryEmit("Збережених профілів голосів не знайдено")
+                        } else {
+                            _snackbarMessages.tryEmit("Знайдено голосів: ${result.profiles.size}")
+                        }
+                    }
+
+                    is RemoteVoicesResult.Failure -> {
+                        _snackbarMessages.tryEmit("Не вдалося завантажити голоси: ${result.reason}")
+                    }
+                }
+            } finally {
+                _isLoadingRemoteVoices.value = false
+            }
+        }
     }
 
     fun testRemoteTts(

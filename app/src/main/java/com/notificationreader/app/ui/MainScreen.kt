@@ -9,7 +9,9 @@ import android.speech.tts.TextToSpeech
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -82,11 +84,13 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.notificationreader.app.R
 import com.notificationreader.app.audio.HeadphoneStatus
+import com.notificationreader.app.audio.RemoteVoiceProfile
 import com.notificationreader.app.audio.TtsSpeechEngine
 import com.notificationreader.app.data.InstalledAppInfo
 import com.notificationreader.app.data.RemoteTtsSettings
 import com.notificationreader.app.language.SupportedLanguage
 import java.util.Locale
+import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -181,8 +185,11 @@ fun MainScreen(
                 VoiceStudioCard(
                     settings = state.remoteTts,
                     isTesting = state.isTestingRemoteTts,
+                    remoteVoices = state.remoteVoices,
+                    isLoadingVoices = state.isLoadingRemoteVoices,
                     onEnabledChange = viewModel::setRemoteTtsEnabled,
                     onToggleLanguage = viewModel::toggleRemoteTtsLanguage,
+                    onLoadVoices = viewModel::loadRemoteVoices,
                     onSave = viewModel::saveRemoteTtsConfig,
                     onTest = { baseUrl, apiKey, model, voice, timeoutSec ->
                         val testLang = SupportedLanguage.entries.firstOrNull {
@@ -582,8 +589,11 @@ private fun LanguagesAndSpeedCard(
 private fun VoiceStudioCard(
     settings: RemoteTtsSettings,
     isTesting: Boolean,
+    remoteVoices: List<RemoteVoiceProfile>,
+    isLoadingVoices: Boolean,
     onEnabledChange: (Boolean) -> Unit,
     onToggleLanguage: (String) -> Unit,
+    onLoadVoices: (baseUrl: String, apiKey: String) -> Unit,
     onSave: (baseUrl: String, apiKey: String, model: String, voice: String, timeoutSec: Int) -> Unit,
     onTest: (baseUrl: String, apiKey: String, model: String, voice: String, timeoutSec: Int) -> Unit,
     onClearCache: () -> Unit
@@ -685,6 +695,49 @@ private fun VoiceStudioCard(
                     )
                 }
 
+                OutlinedButton(
+                    enabled = !isLoadingVoices,
+                    onClick = { onLoadVoices(baseUrl, apiKey) },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    if (isLoadingVoices) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                    }
+                    Text("Завантажити голоси з VoiceStudio")
+                }
+
+                if (remoteVoices.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        remoteVoices.forEach { profile ->
+                            val isSelected = voice.equals(profile.voiceId, ignoreCase = true) ||
+                                voice.equals(profile.name, ignoreCase = true)
+                            val label = if (!profile.language.isNullOrBlank()) {
+                                "${profile.name} (${profile.language})"
+                            } else {
+                                profile.name
+                            }
+                            FilterChip(
+                                selected = isSelected,
+                                onClick = {
+                                    voice = profile.voiceId
+                                    val snappedTimeout = (timeoutValue / 5f).roundToInt() * 5
+                                    onSave(baseUrl, apiKey, model, profile.voiceId, snappedTimeout)
+                                },
+                                label = { Text(label, maxLines = 1) }
+                            )
+                        }
+                    }
+                }
+
                 OutlinedTextField(
                     value = apiKey,
                     onValueChange = { apiKey = it },
@@ -694,6 +747,12 @@ private fun VoiceStudioCard(
                     visualTransformation = PasswordVisualTransformation(),
                     shape = RoundedCornerShape(10.dp)
                 )
+
+                val snappedTimeoutSeconds = ((timeoutValue / 5f).roundToInt() * 5)
+                    .coerceIn(
+                        RemoteTtsSettings.MIN_TIMEOUT_SECONDS,
+                        RemoteTtsSettings.MAX_TIMEOUT_SECONDS
+                    )
 
                 Column {
                     Row(
@@ -707,7 +766,7 @@ private fun VoiceStudioCard(
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                         Text(
-                            text = "${timeoutValue.toInt()} с",
+                            text = "$snappedTimeoutSeconds с",
                             style = MaterialTheme.typography.bodySmall,
                             fontWeight = FontWeight.Medium
                         )
@@ -715,6 +774,7 @@ private fun VoiceStudioCard(
                     Slider(
                         value = timeoutValue,
                         onValueChange = { timeoutValue = it },
+                        steps = 22,
                         valueRange = RemoteTtsSettings.MIN_TIMEOUT_SECONDS.toFloat()..
                             RemoteTtsSettings.MAX_TIMEOUT_SECONDS.toFloat()
                     )
@@ -747,7 +807,7 @@ private fun VoiceStudioCard(
                 ) {
                     Button(
                         onClick = {
-                            onSave(baseUrl, apiKey, model, voice, timeoutValue.toInt())
+                            onSave(baseUrl, apiKey, model, voice, snappedTimeoutSeconds)
                         }
                     ) {
                         Text("Зберегти")
@@ -755,7 +815,7 @@ private fun VoiceStudioCard(
                     OutlinedButton(
                         enabled = !isTesting,
                         onClick = {
-                            onTest(baseUrl, apiKey, model, voice, timeoutValue.toInt())
+                            onTest(baseUrl, apiKey, model, voice, snappedTimeoutSeconds)
                         }
                     ) {
                         if (isTesting) {

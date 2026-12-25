@@ -29,9 +29,9 @@ data class RemoteTtsSettings(
         const val DEFAULT_BASE_URL = "http://192.168.1.100:3900"
         const val DEFAULT_MODEL = "omnivoice"
         const val DEFAULT_VOICE = "default"
-        const val DEFAULT_TIMEOUT_SECONDS = 15
+        const val DEFAULT_TIMEOUT_SECONDS = 45
         const val MIN_TIMEOUT_SECONDS = 5
-        const val MAX_TIMEOUT_SECONDS = 30
+        const val MAX_TIMEOUT_SECONDS = 120
         val DEFAULT_LANGUAGE_TAGS = setOf("uk", "en", "fi")
     }
 }
