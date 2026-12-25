@@ -29,6 +29,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
@@ -61,6 +63,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -69,6 +72,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
@@ -80,6 +84,7 @@ import com.notificationreader.app.R
 import com.notificationreader.app.audio.HeadphoneStatus
 import com.notificationreader.app.audio.TtsSpeechEngine
 import com.notificationreader.app.data.InstalledAppInfo
+import com.notificationreader.app.data.RemoteTtsSettings
 import com.notificationreader.app.language.SupportedLanguage
 import java.util.Locale
 
@@ -169,6 +174,30 @@ fun MainScreen(
                     onTestLanguage = viewModel::testLanguage,
                     onSpeechRateCommit = viewModel::setSpeechRate,
                     onInstallVoices = { openTtsInstallOrSettings(context) }
+                )
+            }
+
+            item(key = "voicestudio_settings") {
+                VoiceStudioCard(
+                    settings = state.remoteTts,
+                    isTesting = state.isTestingRemoteTts,
+                    onEnabledChange = viewModel::setRemoteTtsEnabled,
+                    onToggleLanguage = viewModel::toggleRemoteTtsLanguage,
+                    onSave = viewModel::saveRemoteTtsConfig,
+                    onTest = { baseUrl, apiKey, model, voice, timeoutSec ->
+                        val testLang = SupportedLanguage.entries.firstOrNull {
+                            it.bcp47Tag in state.remoteTts.enabledLanguageTags
+                        } ?: SupportedLanguage.UKRAINIAN
+                        viewModel.testRemoteTts(
+                            baseUrl = baseUrl,
+                            apiKey = apiKey,
+                            model = model,
+                            voice = voice,
+                            timeoutSeconds = timeoutSec,
+                            language = testLang
+                        )
+                    },
+                    onClearCache = viewModel::clearRemoteTtsCache
                 )
             }
 
@@ -543,6 +572,211 @@ private fun LanguagesAndSpeedCard(
                     onValueChange = { sliderValue = it },
                     onValueChangeFinished = { onSpeechRateCommit(sliderValue) },
                     valueRange = TtsSpeechEngine.MIN_SPEECH_RATE..TtsSpeechEngine.MAX_SPEECH_RATE
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun VoiceStudioCard(
+    settings: RemoteTtsSettings,
+    isTesting: Boolean,
+    onEnabledChange: (Boolean) -> Unit,
+    onToggleLanguage: (String) -> Unit,
+    onSave: (baseUrl: String, apiKey: String, model: String, voice: String, timeoutSec: Int) -> Unit,
+    onTest: (baseUrl: String, apiKey: String, model: String, voice: String, timeoutSec: Int) -> Unit,
+    onClearCache: () -> Unit
+) {
+    var expanded by remember { mutableStateOf(settings.enabled) }
+    var baseUrl by remember(settings.baseUrl) { mutableStateOf(settings.baseUrl) }
+    var apiKey by remember(settings.apiKey) { mutableStateOf(settings.apiKey) }
+    var model by remember(settings.model) { mutableStateOf(settings.model) }
+    var voice by remember(settings.voice) { mutableStateOf(settings.voice) }
+    var timeoutValue by remember(settings.timeoutSeconds) {
+        mutableFloatStateOf(settings.timeoutSeconds.toFloat())
+    }
+
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLow
+        )
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { expanded = !expanded },
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "VoiceStudio на ПК (власний голос)",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = if (settings.enabled) {
+                            settings.baseUrl.ifBlank { "Вкажіть URL сервера" }
+                        } else {
+                            "Вимкнено · працює системний Android TTS"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Icon(
+                    imageVector = if (expanded) {
+                        Icons.Filled.KeyboardArrowUp
+                    } else {
+                        Icons.Filled.KeyboardArrowDown
+                    },
+                    contentDescription = if (expanded) "Згорнути" else "Розгорнути",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Switch(
+                    checked = settings.enabled,
+                    onCheckedChange = { enabled ->
+                        onEnabledChange(enabled)
+                        if (enabled) {
+                            expanded = true
+                        }
+                    }
+                )
+            }
+
+            if (expanded) {
+                OutlinedTextField(
+                    value = baseUrl,
+                    onValueChange = { baseUrl = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("URL сервера (LAN або Tailscale)") },
+                    placeholder = { Text("http://192.168.1.50:3900") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(10.dp)
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedTextField(
+                        value = model,
+                        onValueChange = { model = it },
+                        modifier = Modifier.weight(1f),
+                        label = { Text("Модель") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(10.dp)
+                    )
+                    OutlinedTextField(
+                        value = voice,
+                        onValueChange = { voice = it },
+                        modifier = Modifier.weight(1f),
+                        label = { Text("Голос (Voice ID)") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(10.dp)
+                    )
+                }
+
+                OutlinedTextField(
+                    value = apiKey,
+                    onValueChange = { apiKey = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("API ключ (необов'язково)") },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    shape = RoundedCornerShape(10.dp)
+                )
+
+                Column {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Таймаут генерації",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Text(
+                            text = "${timeoutValue.toInt()} с",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
+                    Slider(
+                        value = timeoutValue,
+                        onValueChange = { timeoutValue = it },
+                        valueRange = RemoteTtsSettings.MIN_TIMEOUT_SECONDS.toFloat()..
+                            RemoteTtsSettings.MAX_TIMEOUT_SECONDS.toFloat()
+                    )
+                }
+
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        text = "Мови для VoiceStudio",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        SupportedLanguage.entries.forEach { lang ->
+                            FilterChip(
+                                selected = lang.bcp47Tag in settings.enabledLanguageTags,
+                                onClick = { onToggleLanguage(lang.bcp47Tag) },
+                                label = { Text(lang.shortLabel) }
+                            )
+                        }
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Button(
+                        onClick = {
+                            onSave(baseUrl, apiKey, model, voice, timeoutValue.toInt())
+                        }
+                    ) {
+                        Text("Зберегти")
+                    }
+                    OutlinedButton(
+                        enabled = !isTesting,
+                        onClick = {
+                            onTest(baseUrl, apiKey, model, voice, timeoutValue.toInt())
+                        }
+                    ) {
+                        if (isTesting) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                        }
+                        Text("Тест")
+                    }
+                    Spacer(modifier = Modifier.weight(1f))
+                    TextButton(onClick = onClearCache) {
+                        Text("Очистити кеш")
+                    }
+                }
+
+                Text(
+                    text = "Якщо ПК вимкнений або не встиг за таймаут — автоматично спрацює системний TTS.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
         }

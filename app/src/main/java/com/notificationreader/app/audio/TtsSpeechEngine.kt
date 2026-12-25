@@ -4,6 +4,7 @@ import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
+import android.media.MediaPlayer
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -20,6 +21,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import java.io.File
 import java.util.UUID
 
 data class SpeechSegment(
@@ -38,10 +40,16 @@ class TtsSpeechEngine(
         ERROR
     }
 
-    private data class QueuedUtterance(
-        val segment: SpeechSegment,
-        val speechRate: Float
-    )
+    private sealed interface QueueItem {
+        data class TtsUtterance(
+            val segment: SpeechSegment,
+            val speechRate: Float
+        ) : QueueItem
+
+        data class AudioClip(
+            val file: File
+        ) : QueueItem
+    }
 
     private val appContext = context.applicationContext
     private val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
@@ -49,10 +57,11 @@ class TtsSpeechEngine(
     private val engineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     private val lock = Any()
-    private val queue = ArrayDeque<QueuedUtterance>()
+    private val queue = ArrayDeque<QueueItem>()
     private var initState = InitState.UNINITIALIZED
     private var tts: TextToSpeech? = null
-    private var currentUtteranceId: String? = null
+    private var mediaPlayer: MediaPlayer? = null
+    private var currentItemId: String? = null
     private var hasAudioFocus = false
     private var watchdogJob: Job? = null
     private var isShutDown = false
@@ -84,16 +93,16 @@ class TtsSpeechEngine(
         }
 
         override fun onDone(utteranceId: String?) {
-            mainHandler.post { onUtteranceFinished(utteranceId) }
+            mainHandler.post { onItemFinished(utteranceId) }
         }
 
         @Deprecated("Deprecated in Java")
         override fun onError(utteranceId: String?) {
-            mainHandler.post { onUtteranceFinished(utteranceId) }
+            mainHandler.post { onItemFinished(utteranceId) }
         }
 
         override fun onError(utteranceId: String?, errorCode: Int) {
-            mainHandler.post { onUtteranceFinished(utteranceId) }
+            mainHandler.post { onItemFinished(utteranceId) }
         }
     }
 
@@ -120,33 +129,64 @@ class TtsSpeechEngine(
                 if (queue.size >= MAX_QUEUE_SIZE) {
                     queue.removeFirst()
                 }
-                queue.addLast(QueuedUtterance(segment, coercedRate))
+                queue.addLast(QueueItem.TtsUtterance(segment, coercedRate))
             }
-            if (initState == InitState.READY && currentUtteranceId == null) {
-                shouldStart = true
-            } else if (initState == InitState.UNINITIALIZED || initState == InitState.ERROR) {
+            if (currentItemId == null) {
+                if (queue.firstOrNull() is QueueItem.AudioClip || initState == InitState.READY) {
+                    shouldStart = true
+                }
+            }
+            if (initState == InitState.UNINITIALIZED || initState == InitState.ERROR) {
                 shouldInit = true
             }
         }
 
         if (shouldInit) {
             initializeTts()
-        } else if (shouldStart) {
-            mainHandler.post { speakNext() }
+        }
+        if (shouldStart) {
+            mainHandler.post { playNext() }
+        }
+    }
+
+    fun enqueueAudioClip(file: File) {
+        if (!file.isFile || file.length() <= 0L) return
+
+        if (!HeadphoneDetector.getHeadphoneStatus(appContext).isConnected) {
+            stopAndClear()
+            return
+        }
+
+        val shouldStart: Boolean
+        synchronized(lock) {
+            if (isShutDown) return
+            if (queue.size >= MAX_QUEUE_SIZE) {
+                queue.removeFirst()
+            }
+            queue.addLast(QueueItem.AudioClip(file))
+            shouldStart = currentItemId == null
+        }
+
+        if (shouldStart) {
+            mainHandler.post { playNext() }
         }
     }
 
     fun stopAndClear() {
         val ttsRef: TextToSpeech?
+        val playerRef: MediaPlayer?
         synchronized(lock) {
             queue.clear()
-            currentUtteranceId = null
+            currentItemId = null
             watchdogJob?.cancel()
             watchdogJob = null
             ttsRef = tts
+            playerRef = mediaPlayer
+            mediaPlayer = null
         }
         _isSpeaking.value = false
         runCatching { ttsRef?.stop() }
+        releaseMediaPlayer(playerRef)
         abandonAudioFocusIfNeeded()
     }
 
@@ -165,20 +205,24 @@ class TtsSpeechEngine(
 
     fun shutdown() {
         val ttsRef: TextToSpeech?
+        val playerRef: MediaPlayer?
         synchronized(lock) {
             if (isShutDown) return
             isShutDown = true
             queue.clear()
-            currentUtteranceId = null
+            currentItemId = null
             watchdogJob?.cancel()
             watchdogJob = null
             ttsRef = tts
             tts = null
+            playerRef = mediaPlayer
+            mediaPlayer = null
             initState = InitState.UNINITIALIZED
         }
         _isSpeaking.value = false
         _isReady.value = false
         abandonAudioFocusIfNeeded()
+        releaseMediaPlayer(playerRef)
         runCatching {
             ttsRef?.stop()
             ttsRef?.shutdown()
@@ -202,7 +246,7 @@ class TtsSpeechEngine(
             val instance = TextToSpeech(appContext) { status ->
                 mainHandler.post {
                     val isOk = status == TextToSpeech.SUCCESS
-                    val shouldSpeakNow: Boolean
+                    val shouldStartNow: Boolean
                     synchronized(lock) {
                         if (isShutDown) return@post
                         initState = if (isOk) InitState.READY else InitState.ERROR
@@ -210,16 +254,24 @@ class TtsSpeechEngine(
                             tts?.setAudioAttributes(audioAttributes)
                             tts?.setOnUtteranceProgressListener(progressListener)
                         }
-                        shouldSpeakNow = isOk && currentUtteranceId == null && queue.isNotEmpty()
+                        shouldStartNow = isOk && currentItemId == null && queue.isNotEmpty()
                     }
                     _isReady.value = isOk
                     if (isOk) {
                         onLanguagesReady?.invoke(checkLanguageAvailability())
-                        if (shouldSpeakNow) {
-                            speakNext()
+                        if (shouldStartNow) {
+                            playNext()
                         }
                     } else {
-                        stopAndClear()
+                        // Drop only TTS utterances so queued AudioClips can still play
+                        val shouldPlayClip: Boolean
+                        synchronized(lock) {
+                            queue.removeAll { it is QueueItem.TtsUtterance }
+                            shouldPlayClip = currentItemId == null && queue.isNotEmpty()
+                        }
+                        if (shouldPlayClip) {
+                            playNext()
+                        }
                     }
                 }
             }
@@ -234,85 +286,225 @@ class TtsSpeechEngine(
         }
     }
 
-    private fun speakNext() {
+    private fun playNext() {
         if (!HeadphoneDetector.getHeadphoneStatus(appContext).isConnected) {
             stopAndClear()
             return
         }
 
-        val nextItem: QueuedUtterance
-        val ttsRef: TextToSpeech
-        val utteranceId: String
+        val nextItem: QueueItem
+        val itemId: String
+        val ttsRef: TextToSpeech?
+        var shouldInitTts = false
 
         synchronized(lock) {
-            if (isShutDown || initState != InitState.READY) return
-            if (currentUtteranceId != null) return
+            if (isShutDown || currentItemId != null) return
 
-            val item = queue.removeFirstOrNull()
-            val engine = tts
-            if (item == null || engine == null) {
+            val head = queue.firstOrNull()
+            if (head == null) {
                 _isSpeaking.value = false
                 abandonAudioFocusIfNeeded()
                 return
             }
 
-            nextItem = item
-            ttsRef = engine
-            utteranceId = UUID.randomUUID().toString()
-            currentUtteranceId = utteranceId
+            if (head is QueueItem.TtsUtterance) {
+                if (initState != InitState.READY || tts == null) {
+                    if (initState == InitState.UNINITIALIZED || initState == InitState.ERROR) {
+                        shouldInitTts = true
+                    }
+                    ttsRef = null
+                    nextItem = head
+                    itemId = ""
+                } else {
+                    nextItem = queue.removeFirst()
+                    itemId = UUID.randomUUID().toString()
+                    currentItemId = itemId
+                    ttsRef = tts
+                }
+            } else {
+                nextItem = queue.removeFirst()
+                itemId = UUID.randomUUID().toString()
+                currentItemId = itemId
+                ttsRef = null
+            }
+        }
+
+        if (itemId.isEmpty()) {
+            if (shouldInitTts) {
+                initializeTts()
+            }
+            return
         }
 
         requestAudioFocusIfNeeded()
         _isSpeaking.value = true
 
+        when (nextItem) {
+            is QueueItem.TtsUtterance -> startTtsUtterance(nextItem, ttsRef, itemId)
+            is QueueItem.AudioClip -> startAudioClip(nextItem, itemId)
+        }
+    }
+
+    private fun startTtsUtterance(
+        item: QueueItem.TtsUtterance,
+        ttsRef: TextToSpeech?,
+        itemId: String
+    ) {
+        if (ttsRef == null) {
+            onItemFinished(itemId)
+            return
+        }
+
         val speakResult = runCatching {
-            ttsRef.setSpeechRate(nextItem.speechRate)
-            ttsRef.setLanguage(nextItem.segment.language.locale)
+            ttsRef.setSpeechRate(item.speechRate)
+            applyBestVoice(ttsRef, item.segment.language)
             val params = Bundle().apply {
                 putInt(TextToSpeech.Engine.KEY_PARAM_STREAM, AudioManager.STREAM_MUSIC)
             }
             ttsRef.speak(
-                nextItem.segment.text,
+                item.segment.text,
                 TextToSpeech.QUEUE_FLUSH,
                 params,
-                utteranceId
+                itemId
             )
         }.getOrDefault(TextToSpeech.ERROR)
 
         if (speakResult == TextToSpeech.ERROR) {
-            onUtteranceFinished(utteranceId)
+            onItemFinished(itemId)
             return
         }
 
+        scheduleWatchdog(itemId, UTTERANCE_WATCHDOG_MS)
+    }
+
+    private fun startAudioClip(item: QueueItem.AudioClip, itemId: String) {
+        val player = runCatching {
+            MediaPlayer().apply {
+                setAudioAttributes(audioAttributes)
+                setDataSource(item.file.absolutePath)
+                setOnCompletionListener {
+                    mainHandler.post { onItemFinished(itemId) }
+                }
+                setOnErrorListener { _, _, _ ->
+                    mainHandler.post { onItemFinished(itemId) }
+                    true
+                }
+                setOnPreparedListener { preparedPlayer ->
+                    val shouldPlay = synchronized(lock) {
+                        !isShutDown && currentItemId == itemId && mediaPlayer === preparedPlayer
+                    }
+                    if (!shouldPlay) {
+                        releaseMediaPlayer(preparedPlayer)
+                        return@setOnPreparedListener
+                    }
+                    if (!HeadphoneDetector.getHeadphoneStatus(appContext).isConnected) {
+                        stopAndClear()
+                        return@setOnPreparedListener
+                    }
+                    val started = runCatching { preparedPlayer.start() }.isSuccess
+                    if (!started) {
+                        onItemFinished(itemId)
+                    }
+                }
+                prepareAsync()
+            }
+        }.getOrNull()
+
+        if (player == null) {
+            onItemFinished(itemId)
+            return
+        }
+
+        val stale: Boolean
         synchronized(lock) {
-            if (currentUtteranceId == utteranceId) {
+            stale = isShutDown || currentItemId != itemId
+            if (!stale) {
+                mediaPlayer = player
+            }
+        }
+        if (stale) {
+            releaseMediaPlayer(player)
+            return
+        }
+
+        scheduleWatchdog(itemId, AUDIO_CLIP_WATCHDOG_MS)
+    }
+
+    private fun applyBestVoice(ttsRef: TextToSpeech, language: SupportedLanguage) {
+        val bestVoice = runCatching {
+            ttsRef.voices
+                ?.asSequence()
+                ?.filter { voice ->
+                    voice.locale.language.equals(language.bcp47Tag, ignoreCase = true) &&
+                        voice.features?.contains(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED) != true
+                }
+                ?.sortedWith(
+                    compareByDescending<android.speech.tts.Voice> {
+                        it.locale.country.equals(language.locale.country, ignoreCase = true)
+                    }
+                        .thenByDescending { it.quality }
+                        .thenBy { it.isNetworkConnectionRequired }
+                )
+                ?.firstOrNull()
+        }.getOrNull()
+
+        val voiceApplied = if (bestVoice != null) {
+            runCatching { ttsRef.setVoice(bestVoice) == TextToSpeech.SUCCESS }.getOrDefault(false)
+        } else {
+            false
+        }
+
+        if (!voiceApplied) {
+            ttsRef.setLanguage(language.locale)
+        }
+    }
+
+    private fun scheduleWatchdog(itemId: String, timeoutMs: Long) {
+        synchronized(lock) {
+            if (currentItemId == itemId) {
                 watchdogJob?.cancel()
                 watchdogJob = engineScope.launch {
-                    delay(UTTERANCE_WATCHDOG_MS)
-                    onUtteranceFinished(utteranceId)
+                    delay(timeoutMs)
+                    onItemFinished(itemId)
                 }
             }
         }
     }
 
-    private fun onUtteranceFinished(utteranceId: String?) {
+    private fun onItemFinished(itemId: String?) {
         val hasMore: Boolean
+        val playerRef: MediaPlayer?
         synchronized(lock) {
-            if (utteranceId != null && currentUtteranceId != utteranceId) {
+            if (itemId != null && currentItemId != itemId) {
                 return
             }
             watchdogJob?.cancel()
             watchdogJob = null
-            currentUtteranceId = null
+            currentItemId = null
+            playerRef = mediaPlayer
+            mediaPlayer = null
             hasMore = queue.isNotEmpty()
         }
 
+        releaseMediaPlayer(playerRef)
+
         if (hasMore) {
-            speakNext()
+            playNext()
         } else {
             _isSpeaking.value = false
             abandonAudioFocusIfNeeded()
         }
+    }
+
+    private fun releaseMediaPlayer(player: MediaPlayer?) {
+        if (player == null) return
+        runCatching {
+            if (player.isPlaying) {
+                player.stop()
+            }
+        }
+        runCatching { player.reset() }
+        runCatching { player.release() }
     }
 
     private fun requestAudioFocusIfNeeded() {
@@ -338,5 +530,6 @@ class TtsSpeechEngine(
         const val MAX_SPEECH_RATE = 1.5f
         private const val MAX_QUEUE_SIZE = 15
         private const val UTTERANCE_WATCHDOG_MS = 25_000L
+        private const val AUDIO_CLIP_WATCHDOG_MS = 60_000L
     }
 }

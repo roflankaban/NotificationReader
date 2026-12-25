@@ -6,11 +6,14 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.notificationreader.app.audio.HeadphoneDetector
 import com.notificationreader.app.audio.HeadphoneStatus
+import com.notificationreader.app.audio.RemoteTtsClient
+import com.notificationreader.app.audio.RemoteTtsResult
 import com.notificationreader.app.audio.SpeechSegment
 import com.notificationreader.app.audio.TtsSpeechEngine
 import com.notificationreader.app.data.InstalledAppInfo
 import com.notificationreader.app.data.InstalledAppsRepository
 import com.notificationreader.app.data.ReaderSettings
+import com.notificationreader.app.data.RemoteTtsSettings
 import com.notificationreader.app.data.SettingsRepository
 import com.notificationreader.app.language.SupportedLanguage
 import com.notificationreader.app.service.ReaderRuntimeController
@@ -23,11 +26,14 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import java.util.Locale
 
 data class MainUiState(
     val enabled: Boolean = true,
     val selectedPackages: Set<String> = emptySet(),
     val speechRate: Float = 1.0f,
+    val remoteTts: RemoteTtsSettings = RemoteTtsSettings(),
+    val isTestingRemoteTts: Boolean = false,
     val hasNotificationAccess: Boolean = false,
     val isServiceConnected: Boolean = false,
     val headphoneStatus: HeadphoneStatus = HeadphoneStatus(isConnected = false),
@@ -60,17 +66,20 @@ private data class RuntimeSnapshot(
 
 private data class TtsSnapshot(
     val isReady: Boolean,
-    val languageAvailability: Map<SupportedLanguage, Boolean>
+    val languageAvailability: Map<SupportedLanguage, Boolean>,
+    val isTestingRemoteTts: Boolean
 )
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val settingsRepository = SettingsRepository(application)
     private val installedAppsRepository = InstalledAppsRepository(application)
+    private val remoteTtsClient = RemoteTtsClient(application.cacheDir)
 
     private val _hasNotificationAccess = MutableStateFlow(checkNotificationAccess())
     private val _languageAvailability = MutableStateFlow(
         SupportedLanguage.entries.associateWith { false }
     )
+    private val _isTestingRemoteTts = MutableStateFlow(false)
     private val _allApps = MutableStateFlow<List<InstalledAppInfo>>(emptyList())
     private val _isLoadingApps = MutableStateFlow(true)
     private val _filterState = MutableStateFlow(FilterState())
@@ -110,9 +119,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val ttsFlow = combine(
         testTtsEngine.isReady,
-        _languageAvailability
-    ) { ready, availability ->
-        TtsSnapshot(isReady = ready, languageAvailability = availability)
+        _languageAvailability,
+        _isTestingRemoteTts
+    ) { ready, availability, testingRemote ->
+        TtsSnapshot(
+            isReady = ready,
+            languageAvailability = availability,
+            isTestingRemoteTts = testingRemote
+        )
     }
 
     private val appsStateFlow = combine(
@@ -158,6 +172,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             enabled = settings.enabled,
             selectedPackages = settings.selectedPackages,
             speechRate = settings.speechRate,
+            remoteTts = settings.remoteTts,
+            isTestingRemoteTts = tts.isTestingRemoteTts,
             hasNotificationAccess = runtime.hasNotificationAccess,
             isServiceConnected = runtime.isServiceConnected,
             headphoneStatus = runtime.headphoneStatus,
@@ -228,6 +244,109 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun setRemoteTtsEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            settingsRepository.setRemoteTtsEnabled(enabled)
+        }
+    }
+
+    fun saveRemoteTtsConfig(
+        baseUrl: String,
+        apiKey: String,
+        model: String,
+        voice: String,
+        timeoutSeconds: Int
+    ) {
+        viewModelScope.launch {
+            settingsRepository.updateRemoteTtsConfig(
+                baseUrl = baseUrl,
+                apiKey = apiKey,
+                model = model,
+                voice = voice,
+                timeoutSeconds = timeoutSeconds
+            )
+            _snackbarMessages.tryEmit("Налаштування VoiceStudio збережено")
+        }
+    }
+
+    fun toggleRemoteTtsLanguage(bcp47Tag: String) {
+        viewModelScope.launch {
+            settingsRepository.toggleRemoteTtsLanguage(bcp47Tag)
+        }
+    }
+
+    fun clearRemoteTtsCache() {
+        val deleted = remoteTtsClient.clearCache()
+        _snackbarMessages.tryEmit("Кеш VoiceStudio очищено (видалено файлів: $deleted)")
+    }
+
+    fun testRemoteTts(
+        baseUrl: String,
+        apiKey: String,
+        model: String,
+        voice: String,
+        timeoutSeconds: Int,
+        language: SupportedLanguage = SupportedLanguage.UKRAINIAN
+    ) {
+        val status = HeadphoneDetector.getHeadphoneStatus(getApplication())
+        if (!status.isConnected) {
+            _snackbarMessages.tryEmit("Підключіть навушники, щоб перевірити озвучення")
+            return
+        }
+
+        val currentRemote = uiState.value.remoteTts
+        val updatedConfig = currentRemote.copy(
+            baseUrl = baseUrl.trim(),
+            apiKey = apiKey.trim(),
+            model = model.trim().ifBlank { RemoteTtsSettings.DEFAULT_MODEL },
+            voice = voice.trim().ifBlank { RemoteTtsSettings.DEFAULT_VOICE },
+            timeoutSeconds = timeoutSeconds.coerceIn(
+                RemoteTtsSettings.MIN_TIMEOUT_SECONDS,
+                RemoteTtsSettings.MAX_TIMEOUT_SECONDS
+            )
+        )
+
+        viewModelScope.launch {
+            settingsRepository.updateRemoteTtsConfig(
+                baseUrl = updatedConfig.baseUrl,
+                apiKey = updatedConfig.apiKey,
+                model = updatedConfig.model,
+                voice = updatedConfig.voice,
+                timeoutSeconds = updatedConfig.timeoutSeconds
+            )
+            _isTestingRemoteTts.value = true
+            try {
+                val result = remoteTtsClient.synthesize(
+                    text = language.sampleText,
+                    settings = updatedConfig,
+                    speechRate = uiState.value.speechRate,
+                    bypassCooldown = true
+                )
+                when (result) {
+                    is RemoteTtsResult.Success -> {
+                        if (!HeadphoneDetector.getHeadphoneStatus(getApplication()).isConnected) {
+                            return@launch
+                        }
+                        testTtsEngine.stopAndClear()
+                        testTtsEngine.enqueueAudioClip(result.audioFile)
+                        val info = if (result.fromCache) {
+                            "з кешу"
+                        } else {
+                            String.format(Locale.US, "%.1f с", result.latencyMs / 1000.0)
+                        }
+                        _snackbarMessages.tryEmit("VoiceStudio: готово ($info)")
+                    }
+
+                    is RemoteTtsResult.Failure -> {
+                        _snackbarMessages.tryEmit("Помилка VoiceStudio: ${result.reason}")
+                    }
+                }
+            } finally {
+                _isTestingRemoteTts.value = false
+            }
+        }
+    }
+
     fun updateSearchQuery(query: String) {
         _filterState.value = _filterState.value.copy(searchQuery = query)
     }
@@ -247,6 +366,55 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
 
+        val currentState = uiState.value
+        val useRemote = currentState.remoteTts.enabled &&
+            language.bcp47Tag in currentState.remoteTts.enabledLanguageTags
+
+        if (useRemote) {
+            viewModelScope.launch {
+                _isTestingRemoteTts.value = true
+                try {
+                    val result = remoteTtsClient.synthesize(
+                        text = language.sampleText,
+                        settings = currentState.remoteTts,
+                        speechRate = currentState.speechRate,
+                        bypassCooldown = true
+                    )
+                    if (!HeadphoneDetector.getHeadphoneStatus(getApplication()).isConnected) {
+                        return@launch
+                    }
+                    when (result) {
+                        is RemoteTtsResult.Success -> {
+                            testTtsEngine.stopAndClear()
+                            testTtsEngine.enqueueAudioClip(result.audioFile)
+                            val info = if (result.fromCache) {
+                                "з кешу"
+                            } else {
+                                String.format(Locale.US, "%.1f с", result.latencyMs / 1000.0)
+                            }
+                            _snackbarMessages.tryEmit(
+                                "VoiceStudio [${language.shortLabel}]: готово ($info)"
+                            )
+                        }
+
+                        is RemoteTtsResult.Failure -> {
+                            _snackbarMessages.tryEmit(
+                                "VoiceStudio: ${result.reason} — використано системний TTS"
+                            )
+                            playLocalSample(language)
+                        }
+                    }
+                } finally {
+                    _isTestingRemoteTts.value = false
+                }
+            }
+            return
+        }
+
+        playLocalSample(language)
+    }
+
+    private fun playLocalSample(language: SupportedLanguage) {
         val isAvailable = _languageAvailability.value[language] == true
         if (testTtsEngine.isReady.value && !isAvailable) {
             _snackbarMessages.tryEmit(
